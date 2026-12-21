@@ -165,6 +165,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 排队期间前一次发布可能已更新数据库，先取分支最新提交再覆盖产物。
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: 确认构建输入未变更
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet "$GITHUB_SHA" HEAD -- PKGBUILD yunshu.install .github/workflows/build.yml; then
+            echo "::error::构建输入已变更，停止发布旧产物，请基于最新提交重新运行。"
+            exit 1
+          fi
 
       - name: 下载构建产物
         uses: actions/download-artifact@v4
@@ -195,9 +207,10 @@ jobs:
           ls -1 ./*.pkg.tar.zst
 
       - name: 提交 PKGBUILD 与数据库
+        env:
+          V: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          V="${{ needs.build.outputs.version }}"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -208,9 +221,8 @@ jobs:
             echo "无变更需提交"
             exit 0
           fi
-          git commit -m "upgpkg: yunshu ${V}-1 (auto)"
-          # 可能有人/其它 job 在这期间推过提交，先 rebase 再推
-          git pull --rebase --autostash origin main || true
+          REL=$(grep -oP '^pkgrel=\K.*' PKGBUILD)
+          git commit -m "upgpkg: yunshu ${V}-${REL} (auto)"
           git push
 
       - name: 发布 Release
