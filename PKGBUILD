@@ -3,7 +3,7 @@
 
 pkgname=yunshu
 pkgver=2.3.10.30
-pkgrel=2
+pkgrel=3
 pkgdesc="Enterprise zero-trust (SASE) client by EagleCloud (proprietary)"
 arch=('x86_64')
 url="https://www.eaglecloud.com"
@@ -28,21 +28,17 @@ optdepends=(
 
 options=('!strip' 'emptydirs')
 install="$pkgname.install"
+backup=(
+  'opt/apps/yunshu/files/config/private_ctl.conf'
+  'opt/apps/yunshu/files/config/app_config.json'
+)
 
-# deb 直取厂商官方 CDN 的裸路径（不带 query string）：
-#  - 路径中文件名不含企业标识（企业标识只出现在 ?response-content-disposition 的 filename 里）
-#  - 裸路径无需签名参数，curl -I 实测 200 / 165198620 字节 / 支持断点续传
-#  - 各企业的 Linux 客户端是同一份通用二进制（本机 _HAINWEI 包与 CDN _opple 包 MD5 一致）
-#  - 因此本包不分发软件本体，makepkg 时由用户机器直接从厂商服务器下载
-#
-# 兜底：若厂商删除旧版本目录导致 404，将该版本 deb 转存到本人 GitHub Release，
-#       并把 source 改为 https://github.com/<user>/<repo>/releases/download/<tag>/eaglecloud_yunshu_${pkgver}_amd64.deb
-source=("https://pkg-cdn-hz0.sase.eagleyun.com/app/linux/${pkgver}/ubuntu/x86_64/eaglecloud_yunshu_${pkgver}_amd64.deb")
+_deb="eaglecloud_yunshu_${pkgver}_amd64.deb"
+source=("https://pkg-cdn-hz0.sase.eagleyun.com/app/linux/${pkgver}/ubuntu/x86_64/${_deb}")
+noextract=("$_deb")
 sha256sums=('6d77fbcbd37c8326e72aed9f93a1e6359b632d4f842b945a06b0a25bfb24e72a')
 
 package() {
-  local _deb="eaglecloud_yunshu_${pkgver}_amd64.deb"
-
   # 只解 Debian 的 data 负载，绝不执行原厂 preinst/postinst：
   #  - postinst 会做 DLP 注入（setuid LD_PRELOAD、改 ld.so.conf、hook cupsd 与浏览器）
   #  - postinst 会 systemctl enable 服务（违反 Arch 规范）
@@ -81,14 +77,14 @@ package() {
   # 注意：socket/tmp/logs 这三个目录原厂 deb 里就有（内容是空的），
   # daemon 启动时要往里建 unix socket，缺了会启动即退出。
   # 所以只清空内容，目录本身必须保留。
-  rm -f  "$_app/files/config/config.db"
-  rm -rf "$_app"/files/config/[0-9a-f]*/
-  find "$_app/files/tmp" "$_app/files/socket" "$_app/files/logs" \
-       -mindepth 1 -delete 2>/dev/null || true
   install -dm755 "$_app"/files/{config,tmp,socket,logs}
+  rm -f "$_app/files/config/config.db"{,-wal,-shm,-journal}
+  find "$_app/files/config" -mindepth 1 -maxdepth 1 -regextype posix-extended -type d \
+       -regex '.*/[[:xdigit:]]{32}' -exec rm -rf -- {} +
+  find "$_app/files/tmp" "$_app/files/socket" "$_app/files/logs" \
+       -mindepth 1 -delete
 
   # ── 静态提供原厂 postinst 才会生成的配置 ────────────────────
-  # 不放 post_install：静态文件可预测、卸载时随包自动清干净。
   # corpcode 留空，由用户首次登录时填写（各企业自行输入自己的标识）。
   if [ ! -f "$_app/files/config/private_ctl.conf" ]; then
     echo 'https://sp.eagleyun.cn' > "$_app/files/config/private_ctl.conf"

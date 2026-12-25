@@ -4,7 +4,7 @@
 #   - pacman 会重定向脚本的 stdin/stderr，因此 `[ -t 0 ]` 恒为假，
 #     直接 `read` 读不到用户输入
 #   - 但若安装是在终端里发起（paru/yay/pacman -U），`/dev/tty` 可读
-#   - 若不是终端发起（CI、脚本、--noconfirm），`/dev/tty` 打不开，必须直接跳过
+#   - 没有控制终端时直接跳过；--noconfirm 本身不会断开终端
 #
 # 因此所有提问都必须写 `< /dev/tty`，且失败时退回「不自动操作」，
 # 绝不能让安装因此中断。
@@ -78,83 +78,91 @@ post_upgrade() {
 │  云枢 (YunShu) 已升级                                        │
 └──────────────────────────────────────────────────────────────┘
 
-若服务此前已启用，升级后会自动重启；否则请手动启用：
+如需让运行中的后台服务使用新版本，请在可以中断连接时执行：
 
-    sudo systemctl enable --now yunshu-daemon
+    sudo systemctl try-restart yunshu-daemon
+
+若出现 .pacnew 文件，请检查并合并配置。
 
 EOF
 }
 
-# 从 /etc/pacman.conf 移除 [yunshu] 仓库段。
-#
-# 这个段是用户按安装文档手动添加的（pacman 不管理），所以卸载时必须自己清掉，
-# 否则 `pacman -Rns yunshu` 之后系统里还留着一个指向已删仓库的配置。
-#
-# 安全性：
-#   - 先用 awk 精确匹配「从 ^[yunshu]$ 到下一个 ^[ 或文件尾」，不会误删其它仓库
-#   - 改前备份为 .bak-yunshu-<时间戳>
-#   - 只在段确实存在时才动文件，并做语法自检；失败则回滚
-_yunshu_remove_repo() {
-  local conf=/etc/pacman.conf
+pre_remove() {
+  [ -d /run/systemd/system ] || return 0
+  systemctl disable --now yunshu-daemon.service yunshu-updater.service ||
+    printf '>>> 请检查云枢后台服务是否已停止。\n' >&2
+
+  getent passwd | awk -F: '$3>=1000 && $3<65534 {print $3":"$4":"$6}' | while IFS=: read -r uid gid home; do
+    [ -S "/run/user/$uid/bus" ] || continue
+    setpriv --reuid="$uid" --regid="$gid" --clear-groups env HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+      systemctl --user disable --now yunshu-cross.service ||
+      printf '>>> 请检查 UID %s 的云枢图形服务是否已停止。\n' "$uid" >&2
+  done
+}
+
+_yunshu_remove_repo() (
+  local conf=/etc/pacman.conf backup tmp
+  [ ! -L "$conf" ] || return 1
   [ -f "$conf" ] || return 0
-  grep -q '^\[yunshu\]$' "$conf" || return 0
-
-  local stamp backup tmp
-  stamp=$(date +%Y%m%d%H%M%S)
-  backup="${conf}.bak-yunshu-${stamp}"
-  tmp="${conf}.yunshu-tmp"
-
-  cp -p "$conf" "$backup" || return 0
+  grep -Eq '^[[:space:]]*\[yunshu\][[:space:]]*(#.*)?$' "$conf" || {
+    [ "$?" = 1 ] && return 0
+    return 1
+  }
+  backup=$(mktemp "${conf}.bak-yunshu-$(date +%Y%m%d%H%M%S).XXXXXX") || return 1
+  cp -p "$conf" "$backup" || return 1
+  tmp=$(mktemp "${conf}.yunshu-XXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  cp --attributes-only -p "$backup" "$tmp" || return 1
 
   awk '
-    /^\[yunshu\]$/ { skip=1; next }
-    skip && /^\[/ { skip=0 }
-    !skip { print }
-  ' "$conf" > "$tmp" || { rm -f "$tmp"; return 0; }
+    /^[[:space:]]*\[yunshu\][[:space:]]*(#.*)?$/ { skip=1; next }
+    /^[[:space:]]*\[/ { skip=0 }
+    !skip || /^[[:space:]]*(#|$)/ { print }
+  ' "$backup" > "$tmp" || return 1
 
-  # 收掉可能产生的多余尾随空行
-  awk 'NF { blank=0 } !NF { if (blank++) next } { print }' "$tmp" > "${tmp}.2" \
-    && mv "${tmp}.2" "$tmp"
+  pacman-conf --config "$tmp" >/dev/null || return 1
+  cmp -s "$backup" "$conf" || return 1
+  mv -fT "$tmp" "$conf" || return 1
+  printf '>>> 已从 %s 移除 [yunshu] 仓库段（备份：%s）\n' "$conf" "$backup"
+)
 
-  # 语法自检：pacman-conf 能解析才替换
-  if pacman-conf --config "$tmp" >/dev/null 2>&1; then
-    mv "$tmp" "$conf"
-    printf '>>> 已从 %s 移除 [yunshu] 仓库段（备份：%s）\n' "$conf" "$backup" > /dev/tty 2>/dev/null \
-      || printf '>>> 已从 %s 移除 [yunshu] 仓库段（备份：%s）\n' "$conf" "$backup"
-  else
-    rm -f "$tmp"
-    printf '>>> 未能安全移除 [yunshu] 仓库段，请手动编辑 %s（备份在 %s）\n' "$conf" "$backup" > /dev/tty 2>/dev/null || true
-  fi
+_yunshu_remove_runtime() {
+  local files=/opt/apps/yunshu/files dir
+  [ "$(realpath -m "$files")" = "$files" ] || return 1
+  for dir in "$files/config" "$files/tmp" "$files/socket" "$files/logs"; do
+    [ ! -L "$dir" ] || return 1
+    [ -d "$dir" ] || continue
+    if [ "$dir" = "$files/config" ]; then
+      rm -f "$dir/config.db" "$dir/config.db-wal" "$dir/config.db-shm" "$dir/config.db-journal" || return 1
+      find "$dir" -mindepth 1 -maxdepth 1 -regextype posix-extended -type d \
+        -regex '.*/[[:xdigit:]]{32}' -exec rm -rf --one-file-system -- {} + || return 1
+    else
+      find "$dir" -xdev -mindepth 1 -delete || return 1
+    fi
+    rmdir "$dir" 2>/dev/null || true
+  done
+  rmdir "$files" /opt/apps/yunshu 2>/dev/null || true
 }
 
 post_remove() {
-  _yunshu_remove_repo
+  _yunshu_remove_runtime || printf '>>> 请手动检查 /opt/apps/yunshu/files 中的登录凭证和缓存。\n' >&2
 
-  # 清理 pacman 同步缓存中本仓库的数据库
-  rm -f /var/lib/pacman/sync/yunshu.db /var/lib/pacman/sync/yunshu.db.sig \
-        /var/lib/pacman/sync/yunshu.files /var/lib/pacman/sync/yunshu.files.sig 2>/dev/null
+  if _yunshu_remove_repo; then
+    local sync=/var/lib/pacman/sync
+    if [ "$(realpath -m "$sync")" = "$sync" ]; then
+      rm -f "$sync/yunshu.db" "$sync/yunshu.db.sig" "$sync/yunshu.files" "$sync/yunshu.files.sig" || return 1
+    fi
+  else
+    printf '>>> 未改动仓库配置和缓存，请手动检查 /etc/pacman.conf 的 [yunshu] 段。\n' >&2
+  fi
 
-  # 清理运行时产物。这些文件不在包文件清单内（pacman 不会删），
-  # 且其中的 config.db 含有效登录凭证（JWT / corp_code / 设备序列号）。
-  rm -f  /opt/apps/yunshu/files/config/config.db        2>/dev/null || true
-  rm -rf /opt/apps/yunshu/files/config/[0-9a-f]*/       2>/dev/null || true
-  rm -rf /opt/apps/yunshu/files/tmp/*                   2>/dev/null || true
-  rm -rf /opt/apps/yunshu/files/socket/*                2>/dev/null || true
-  rm -rf /opt/apps/yunshu/files/logs/*                  2>/dev/null || true
-
-  # 移除用户级自启动死链（原厂安装会写入，指向 /opt 下的 desktop 文件）
-  getent passwd | awk -F: '$3>=1000 && $3<65534 {print $6}' | while read -r _home; do
-    [ -e "$_home/.config/autostart/yunshu.desktop" ] && rm -f "$_home/.config/autostart/yunshu.desktop"
+  # 家目录由用户控制，不能以 root 身份沿用户提供的路径删除文件。
+  getent passwd | awk -F: '$3>=1000 && $3<65534 {print $3":"$4":"$6}' | while IFS=: read -r uid gid home; do
+    case "$home" in /?*) ;; *) continue ;; esac
+    [ "$(realpath -m "$home/.config/autostart")" = "$home/.config/autostart" ] || continue
+    setpriv --reuid="$uid" --regid="$gid" --clear-groups rm -f -- "$home/.config/autostart/yunshu.desktop" ||
+      printf '>>> 请检查 %s 的云枢自启动项。\n' "$home" >&2
   done
-
-  # 移除残留的空目录。
-  # 因为包内用 emptydirs 保留了 socket/tmp/logs 等空目录，
-  # pacman 卸载时只删文件、不会删这些显式声明的目录，
-  # 会把 /opt/apps/yunshu 留成一个空壳。
-  find /opt/apps/yunshu -depth -type d -empty -delete 2>/dev/null || true
-  rmdir /opt/apps/yunshu /opt/apps 2>/dev/null || true
-
-  systemctl daemon-reload 2>/dev/null || true
 
   cat <<'EOF'
 
@@ -162,19 +170,15 @@ post_remove() {
 │  云枢 (YunShu) 已卸载                                        │
 └──────────────────────────────────────────────────────────────┘
 
-以下内容已清理：
-  - 程序文件与系统集成项
-  - /opt/apps/yunshu 下含登录凭证的 config.db 与策略缓存
-  - 用户级自启动项
-
-以下内容保留（遵循 Arch「包不碰家目录」惯例）：
+用户配置目录保留：
 
     ~/.config/YunshuCross/
 
-  ⚠️ 该目录含 Cookies 与登录态。若要连同凭证彻底清除：
+  该目录含 Cookies 与登录态。若要清除，请以对应用户身份执行：
 
       rm -rf ~/.config/YunshuCross
 
+普通卸载可能保留修改过的静态配置（.pacsave），请按需检查。
 若图形界面进程仍在运行，注销并重新登录可确保其退出。
 
 EOF
