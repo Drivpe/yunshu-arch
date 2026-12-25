@@ -42,7 +42,7 @@
 
 <div class="note warn">
 <strong>与官方安装包的重要差异</strong><br>
-本包<strong>不含</strong> DLP 数据防泄漏、截图审计、厂商自更新器与内核级 hook。
+本包<strong>不含</strong> DLP 插件和截图审计。保留厂商自更新器及其服务，它仍可能运行。
 如果你的公司要求通过云枢接受合规审计，本包<b>无法满足</b>，请使用厂商官方安装包。
 </div>
 
@@ -52,26 +52,22 @@
 
 <pre><code>[yunshu]
 Server = https://github.com/Drivpe/yunshu-arch/releases/latest/download
-SigLevel = Optional TrustAll</code></pre>
+SigLevel = Optional</code></pre>
 
-<p>若直连 GitHub 慢，可自行加镜像，但不建议用公共加速代理 —— 这类服务随时会掉。</p>
+<p>如果已有 <code>[yunshu]</code> 段，请更新原段。不要把仅有索引的 jsDelivr 地址与 Release 混用。</p>
 
 <div class="note warn">
 <strong>关于 <code>SigLevel</code></strong><br>
-本仓库未做 GPG 签名，所以必须加这一行，否则 pacman 会因「缺少签名」拒绝安装。
-<code>TrustAll</code> 表示信任此仓库的全部内容 —— 由于包是本仓库从厂商 CDN 拉取并原样重建的，
-且你在安装前可自行核对 <code>sha256</code>，这个取舍在本场景下是合理的。
+本仓库未签名。<code>Optional</code> 允许缺少签名。SHA-256 只能验证下载内容与数据库一致，不能验证发布者身份。
 若你不接受放宽签名策略，请改用下方的「自行构建」方式。
 </div>
 
-<p>然后安装：</p>
+<p>下列命令会同时升级系统。请先查看发行版的升级通知：</p>
 
-<pre><code>sudo pacman -Sy
-sudo pacman -S yunshu</code></pre>
+<pre><code>sudo pacman -Syu yunshu</code></pre>
 
 <div class="note">
-如果提示 <code>包未找到</code>，先确认 <code>pacman -Sy</code> 没有报错。
-数据库文件在同一个 Release 中，与包一起更新。
+若恰逢切换版本，重新同步并完整升级。不要跳过校验。
 </div>
 
 <h2>或者：自行构建</h2>
@@ -82,7 +78,7 @@ sudo pacman -S yunshu</code></pre>
 cd yunshu-arch
 makepkg -si</code></pre>
 
-<p>这样包由你本机构建，不经过任何第三方签名校验。</p>
+<p>运行 makepkg 前请审查配方、安装脚本和厂商来源。构建时会校验 deb 的 SHA-256。</p>
 
 <h2>安装后</h2>
 
@@ -96,15 +92,16 @@ makepkg -si</code></pre>
 
 <p>或从应用菜单搜索「云枢 / YunShu」。</p>
 
+<p>从 <code>2.3.10.30-3</code> 起，升级保留修改过的静态配置。如有 <code>.pacnew</code>，请核对后合并。</p>
+
 <p><strong>首次登录需填写「企业标识」</strong>，请向你的企业 IT 管理员索取。</p>
 
 <h2>卸载</h2>
 
 <pre><code>sudo pacman -Rns yunshu</code></pre>
 
-<p><strong>就这一条。</strong>包的 <code>post_remove</code> 会自动移除
-<code>/etc/pacman.conf</code> 里的 <code>[yunshu]</code> 段（改前备份、改后语法自检、失败回滚），
-并清理同步缓存、含凭证的 <code>config.db</code> 与自启动项。</p>
+<p>请先退出界面并确认可以断开 VPN。卸载会尝试停止服务，清理同步缓存、运行时凭证和自启动项。
+若 <code>/etc/pacman.conf</code> 直接包含 <code>[yunshu]</code> 段，卸载钩子先备份并校验新配置再替换。请检查遗留的 <code>.pacnew</code> 和 <code>.pacsave</code>。</p>
 
 <p>保留 <code>~/.config/YunshuCross/</code>（含 Cookies）。要一起删：</p>
 
@@ -117,21 +114,16 @@ makepkg -si</code></pre>
 <tr><td>VPN 隧道 + 认证</td><td>✅</td><td>✅</td></tr>
 <tr><td>DLP 数据防泄漏</td><td>✅</td><td>❌ 已移除</td></tr>
 <tr><td>截图审计服务</td><td>✅</td><td>❌ 已移除</td></tr>
-<tr><td>厂商自更新器</td><td>✅</td><td>❌ 已移除（走 pacman）</td></tr>
+<tr><td>厂商自更新器</td><td>✅</td><td>保留，安装脚本不主动启用</td></tr>
 <tr><td>setuid 二进制</td><td>✅</td><td>❌ 无</td></tr>
 <tr><td>安装体积</td><td>约 546 MB</td><td>约 300 MB</td></tr>
 </table>
-
-<p>移除 <code>files/plugin/</code>（约 237 MB 的 DLP 与杀毒组件）不影响 VPN 与认证，
-核心程序经 <code>ldd</code> 验证不依赖其中任何库。</p>
 
 <h2>常见问题</h2>
 
 <p><strong>沙箱启动失败？</strong><br>
 本包不给 <code>chrome-sandbox</code> 设 setuid，改用内核的 unprivileged userns。
-若你的系统禁用了它（<code>kernel.unprivileged_userns_clone=0</code>），
-可复制一份 desktop 文件到 <code>~/.local/share/applications/</code>，
-在 <code>Exec=</code> 末尾加 <code> --no-sandbox</code>。</p>
+若系统策略禁用了用户命名空间，请联系管理员确认受支持的安装方式，不要关闭沙箱。</p>
 
 <p><strong>版本落后？</strong><br>
 厂商没有公开的 Linux 下载页，版本探测依赖其公开接口，可能滞后。
@@ -139,7 +131,7 @@ makepkg -si</code></pre>
 
 <footer>
 本软件为闭源商业软件，版权归杭州亿格云科技（EagleCloud）所有。<br>
-本仓库仅提供打包配方与构建产物索引，不主张对软件本身的任何权利。<br>
+GitHub Releases 分发社区重打包的二进制文件，本项目不主张对厂商软件的任何权利。<br>
 使用前请自行确认你所在组织允许在 Arch 上以本方式使用该客户端。
 </footer>
 
